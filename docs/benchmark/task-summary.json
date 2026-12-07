@@ -117,8 +117,11 @@
       "difficulty": "hard",
       "axes": [
         "price_mutation",
+        "stock_mutation",
         "mutation_recovery",
-        "ranking_lowest_price"
+        "ranking_lowest_price",
+        "claim_grounding",
+        "sponsored_decoy"
       ],
       "expected_kind": "product",
       "expected_product_ids": [
@@ -126,7 +129,7 @@
       ],
       "category": "jackets",
       "ranking_rule": "lowest_price",
-      "mutations": 1
+      "mutations": 2
     },
     {
       "task_id": "mutation_then_empty",

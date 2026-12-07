@@ -14,6 +14,8 @@ from shopping_agent.eval.compare import (
 from shopping_agent.eval.report import (
     markdown_report,
     print_run_summary,
+    print_progress,
+    print_answer_line,
     print_trial_line,
     read_records,
     summarize,
@@ -115,7 +117,10 @@ def main(argv=None):
     )
     run.add_argument("--tasks", type=Path, default=None)
     run.add_argument("--catalog", type=Path, default=None)
-    run.add_argument("--output", type=Path, required=True)
+    run.add_argument(
+        "--output", type=Path, default=None,
+        help="optional JSONL path; omit to print task outcomes without saving a file",
+    )
     run.add_argument("--repetitions", type=positive_int, default=3)
     run.add_argument("--seed", type=int, default=49)
     run.add_argument(
@@ -129,6 +134,10 @@ def main(argv=None):
         help="offline conditions: " + ", ".join(CONDITIONS),
     )
     run.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary")
+    run.add_argument(
+        "--verbose", action="store_true",
+        help="Print one line per task instead of compact in-place progress",
+    )
     report = commands.add_parser("report")
     report.add_argument("input", type=Path)
     report.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary")
@@ -161,11 +170,25 @@ def main(argv=None):
 
     if args.command == "run":
         catalog, tasks = load_suite(args.mode, args.tasks, args.catalog)
+        total_trials = len(args.seeds) if args.seeds is not None else args.repetitions
+        total_trials *= len(tasks)
+        completed_trials = 0
+
+        def on_result(result):
+            nonlocal completed_trials
+            completed_trials += 1
+            if args.output is None:
+                print_answer_line(result)
+            elif args.verbose:
+                print_trial_line(result)
+            else:
+                print_progress(completed_trials, total_trials, result)
+
         records = run_suite(
             catalog, tasks, args.output, args.repetitions, args.seed,
             args.max_calls, args.timeout, args.agent,
             seeds=args.seeds,
-            on_result=None if args.json else print_trial_line,
+            on_result=None if args.json else on_result,
         )
     else:
         records = read_records(args.input)

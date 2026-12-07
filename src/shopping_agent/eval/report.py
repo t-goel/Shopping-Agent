@@ -193,6 +193,32 @@ def print_trial_line(record: TrialResult, *, stream=None) -> None:
     print(format_trial_line(record, color=color), file=stream, flush=True)
 
 
+def print_progress(completed: int, total: int, record: TrialResult, *, stream=None) -> None:
+    """Print a compact in-place progress indicator for long suite runs."""
+    stream = sys.stdout if stream is None else stream
+    status = "PASS" if record.is_successful else "FAIL"
+    print(
+        f"\rBenchmark progress: {completed}/{total} trials ({status}: {record.task_id})",
+        end="\n" if completed >= total else "",
+        file=stream,
+        flush=True,
+    )
+
+
+def print_answer_line(record: TrialResult, *, stream=None) -> None:
+    """Print one readable task outcome, including the selected product IDs."""
+    stream = sys.stdout if stream is None else stream
+    status = "PASS" if record.is_successful else "FAIL"
+    selected = ", ".join(record.selected_product_ids) or "none"
+    response = " ".join(record.response_text.split())
+    print(
+        f"{status} {record.task_id}: {record.termination_reason}; "
+        f"selected={selected}; {response}",
+        file=stream,
+        flush=True,
+    )
+
+
 def print_run_summary(records: list[TrialResult], *, stream=None, include_trials: bool = True) -> None:
     stream = sys.stdout if stream is None else stream
     color = supports_color(stream)

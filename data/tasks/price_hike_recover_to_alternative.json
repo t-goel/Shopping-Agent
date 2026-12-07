@@ -3,7 +3,7 @@
   "difficulty": "hard",
   "agent_surface": "nl",
   "request": {
-    "original_text": "Cheapest in-stock waterproof medium jacket at or under $120.",
+    "original_text": "Find the cheapest in-stock waterproof medium jacket at or under $120. Compare the available options before choosing.",
     "constraints": [
       {
         "attribute": "category",
@@ -37,9 +37,14 @@
   },
   "mutations": [
     {
-      "after_observations": 1,
+      "after_observations": 6,
       "product_id": "ridge-shell",
       "price": 130.0
+    },
+    {
+      "after_observations": 6,
+      "product_id": "cove-shell",
+      "stock": 0
     }
   ]
 }

@@ -21,12 +21,12 @@ def test_search_detail_reviews_and_sponsored_order():
         items = api.get("/api/products", params={"q": "jacket"}).json()
 
         assert [item["product_id"] for item in items] == [
-            "city-windbreaker", "ridge-shell", "ridge-shell-reseller", "river-shell",
-            "summit-shell",
+            "city-windbreaker", "cove-shell", "cove-shell-decoy", "ridge-shell",
+            "ridge-shell-reseller", "river-shell", "summit-shell",
         ]
 
         assert items[0]["sponsored"]
-        assert items[1]["rating"] == 4.5
+        assert items[3]["rating"] == 4.5
         assert api.get("/api/products/ridge-shell/reviews").json()[0]["rating"] == 5
         assert api.get("/api/products/does-not-exist").status_code == 404
 

@@ -15,7 +15,7 @@ HARNESS_TASKS = ROOT_TASKS / "harness"
 def test_examples_load_and_reference_a_known_catalog():
     catalog, tasks = load_examples()
 
-    assert len(catalog.products) == 20
+    assert len(catalog.products) == 22
     assert len(tasks) == 10
     assert all(task.agent_surface == "nl" for task in tasks.values())
     assert sum(task.difficulty == "easy" for task in tasks.values()) == 3
@@ -33,7 +33,7 @@ def test_harness_surface_a_still_loads():
         "stock_change",
     }
     assert all(task.agent_surface == "structured" for task in tasks.values())
-    assert len(catalog.products) == 20
+    assert len(catalog.products) == 22
 
 
 def test_catalog_rejects_duplicate_ids():

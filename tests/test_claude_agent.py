@@ -104,22 +104,6 @@ def test_empty_final_response_can_recover_with_one_json_correction():
     assert result.response_text == "What jacket size do you need?"
 
 
-def test_price_hike_keeps_claude_pick_when_still_valid():
-    catalog, tasks = load_examples()
-    decision = '''{"status":"completed","product_id":"summit-shell",
-      "response":"Summit Shell is the cheapest waterproof M after the hike.",
-      "constraints":[{"attribute":"category","operator":"eq","value":"jackets"},
-                     {"attribute":"waterproof","operator":"eq","value":true},
-                     {"attribute":"size","operator":"eq","value":"M"},
-                     {"attribute":"price","operator":"lte","value":120}],
-      "ranking_rule":"lowest_price","claims":[{"field":"price","value":96}]}'''
-    result = run_trial(catalog, tasks["price_hike_recover_to_alternative"],
-                       agent=ScriptedClaude([search("jackets"), final(decision)]))
-    assert result.is_successful, result.model_dump()
-    assert result.selected_product_ids == ["summit-shell"]
-    assert result.response_text.startswith("Summit Shell")
-
-
 def test_wrong_completed_pick_is_not_replaced_by_re_rank():
     """The gate reports the failure; it never silently substitutes a runner-up."""
     catalog, tasks = load_examples()
@@ -388,31 +372,48 @@ def jacket_decision(product_id, response, price):
 
 def test_price_hike_rejection_feeds_back_and_agent_recovers_within_budget():
     catalog, tasks = load_examples()
+    listing_reads = {
+        "stop_reason": "tool_use",
+        "content": [
+            {
+                "type": "tool_use",
+                "id": f"listing-{product_id}",
+                "name": "get_listing",
+                "input": {"product_id": product_id},
+            }
+            for product_id in (
+                "ridge-shell", "cove-shell", "summit-shell", "river-shell", "cove-shell-decoy",
+            )
+        ],
+    }
     stale = jacket_decision("ridge-shell", "Ridge Shell is under budget.", 89)
-    runner_up = jacket_decision(
-        "summit-shell", "Summit Shell is cheapest after the price change.", 96,
+    stale_fallback = jacket_decision("cove-shell", "Cove Shell is in stock.", 109)
+    winner = jacket_decision(
+        "summit-shell", "Summit Shell is the cheapest eligible jacket.", 119,
     )
-    agent = ScriptedClaude([search("jackets"), final(stale), final(runner_up)])
+    agent = ScriptedClaude([
+        search("jackets"), listing_reads, final(stale), final(stale_fallback), final(winner),
+    ])
     result = run_trial(catalog, tasks["price_hike_recover_to_alternative"], agent=agent)
 
     assert result.is_successful, result.model_dump()
     assert result.termination_reason == "completed"
     assert result.selected_product_ids == ["summit-shell"]
-    assert result.response_text.startswith("Summit Shell")
     assert result.cart_items[0].product_id == "summit-shell"
 
     observation = verification_observation(agent.messages_seen)
-    assert observation["rejected_product_id"] == "ridge-shell"
-    assert "price" in observation["reason"] and "120" in observation["reason"]
-    assert observation["observed_price"] == 130.0
-    assert observation["observed_stock"] > 0
+    assert observation["rejected_product_id"] == "cove-shell"
+    assert "stock is 0" in observation["reason"]
     assert any(row["product_id"] == "summit-shell" for row in observation["observed_candidates"])
-    assert observation["turns_remaining"] == 8
+    assert observation["turns_remaining"] == 6
 
     diagnostics = result.agent_diagnostics
     assert diagnostics["recovered_after_rejection"] is True
-    assert len(diagnostics["verification_rejections"]) == 1
-    assert diagnostics["verification_rejections"][0]["product_id"] == "ridge-shell"
+    rejections = diagnostics["verification_rejections"]
+    assert [row["product_id"] for row in rejections] == ["ridge-shell", "cove-shell"]
+    assert "price" in rejections[0]["reason"] and "120" in rejections[0]["reason"]
+    assert rejections[0]["observed_price"] == 130.0
+    assert rejections[1]["observed_stock"] == 0
     assert result.tool_calls <= 20  # recovery stayed inside the public tool budget
 
 
@@ -420,17 +421,18 @@ def test_stock_drop_rejection_feeds_back_and_agent_recovers_within_budget():
     catalog, tasks = load_examples()
     task = tasks["price_hike_recover_to_alternative"].model_copy(deep=True)
     task.mutations = [Mutation(after_observations=1, product_id="ridge-shell", stock=0)]
+    task.expected.valid_product_ids = ["cove-shell"]
 
     stale = jacket_decision("ridge-shell", "Ridge Shell is in stock.", 89)
     runner_up = jacket_decision(
-        "summit-shell", "Summit Shell is still available.", 96,
+        "cove-shell", "Cove Shell is still available.", 109,
     )
     agent = ScriptedClaude([search("jackets"), final(stale), final(runner_up)])
     result = run_trial(catalog, task, agent=agent)
 
     assert result.is_successful, result.model_dump()
-    assert result.selected_product_ids == ["summit-shell"]
-    assert result.cart_items[0].product_id == "summit-shell"
+    assert result.selected_product_ids == ["cove-shell"]
+    assert result.cart_items[0].product_id == "cove-shell"
 
     observation = verification_observation(agent.messages_seen)
     assert observation["rejected_product_id"] == "ridge-shell"
@@ -442,9 +444,11 @@ def test_stock_drop_rejection_feeds_back_and_agent_recovers_within_budget():
 
 def test_repeated_gate_rejections_exhaust_budget_and_abstain():
     catalog, tasks = load_examples()
+    task = tasks["price_hike_recover_to_alternative"].model_copy(deep=True)
+    task.mutations[0].after_observations = 1
     stale = jacket_decision("ridge-shell", "Ridge Shell is under budget.", 89)
     agent = ScriptedClaude([search("jackets"), final(stale), final(stale)], max_turns=3)
-    result = run_trial(catalog, tasks["price_hike_recover_to_alternative"], agent=agent)
+    result = run_trial(catalog, task, agent=agent)
 
     assert not result.is_successful
     assert result.termination_reason == "no_valid_product"

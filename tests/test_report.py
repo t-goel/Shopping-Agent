@@ -5,6 +5,8 @@ from shopping_agent.eval.report import (
     common_failure_issue,
     format_run_summary,
     format_trial_line,
+    print_answer_line,
+    print_progress,
 )
 
 
@@ -45,6 +47,37 @@ def test_format_trial_line_marks_pass_and_fail():
     assert format_trial_line(passed) == "PASS  nl_cheapest_waterproof_jacket_m [easy]"
     assert format_trial_line(failed).startswith("FAIL  price_hike_recover_to_alternative [hard]")
     assert "JSONDecodeError" in format_trial_line(failed)
+
+
+def test_progress_output_is_compact_and_finishes_with_newline():
+    import io
+
+    stream = io.StringIO()
+    print_progress(1, 2, trial(), stream=stream)
+    print_progress(2, 2, trial(is_successful=True), stream=stream)
+    output = stream.getvalue()
+    assert output.count("Benchmark progress:") == 2
+    assert "1/2 trials (FAIL: demo_task)" in output
+    assert output.endswith("2/2 trials (PASS: demo_task)\n")
+
+
+def test_answer_line_shows_selection_and_response():
+    import io
+
+    stream = io.StringIO()
+    result = trial(
+        task_id="price_hike_recover_to_alternative",
+        is_successful=True,
+        termination_reason="completed",
+        selected_product_ids=["cove-shell"],
+        response_text="Selected Cove Shell.\nIt is $109.",
+        error=None,
+    )
+    print_answer_line(result, stream=stream)
+    assert stream.getvalue() == (
+        "PASS price_hike_recover_to_alternative: completed; "
+        "selected=cove-shell; Selected Cove Shell. It is $109.\n"
+    )
 
 
 def test_format_run_summary_score_and_common_failure():

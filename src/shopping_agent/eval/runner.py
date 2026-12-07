@@ -7,6 +7,8 @@ import multiprocessing
 import platform
 import random
 import sys
+import warnings
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
@@ -171,7 +173,18 @@ def run_trial(
     on_trace=None,
 ) -> TrialResult:
     """Worker core; suite's parent process supplies the noncooperative deadline."""
-    from starlette.testclient import TestClient
+    # Starlette emits this once in every isolated worker while importing its
+    # legacy httpx-backed TestClient. Filter only this known deprecation; leave
+    # unrelated warnings visible. The runner still uses TestClient in process.
+    with warnings.catch_warnings():
+        from starlette.exceptions import StarletteDeprecationWarning
+
+        warnings.filterwarnings(
+            "ignore",
+            message=r"Using `httpx` with `starlette\.testclient` is deprecated; install `httpx2` instead\.",
+            category=StarletteDeprecationWarning,
+        )
+        from starlette.testclient import TestClient
 
     create_app, store = _build_store(catalog, task)
     selected_agent, agent_name = validate_experiment(task=task, agent=agent)
@@ -359,7 +372,7 @@ def isolated_trial(
 def run_suite(
     catalog: CatalogExample | IngestCatalog,
     tasks: dict[str, TaskDefinition],
-    output: Path,
+    output: Path | None = None,
     repetitions: int = 3,
     seed: int = 498,
     max_calls: int = 20,
@@ -376,11 +389,13 @@ def run_suite(
         raise ValueError("seeds must not be empty")
 
     validate_experiment(tasks=tasks, agent_name=agent_name)
-    output.parent.mkdir(parents=True, exist_ok=True)
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
     results: list[TrialResult] = []
 
     # Refuse to overwrite previous experiments silently.
-    with output.open("x", encoding="utf-8") as stream:
+    output_context = output.open("x", encoding="utf-8") if output is not None else nullcontext(None)
+    with output_context as stream:
         for trial_number, trial_seed in enumerate(seeds, start=1):
             rng = random.Random(trial_seed)
             order = sorted(tasks)
@@ -396,8 +411,9 @@ def run_suite(
                     task_order=order,
                     task_position=position,
                 )
-                stream.write(result.model_dump_json() + "\n")
-                stream.flush()
+                if stream is not None:
+                    stream.write(result.model_dump_json() + "\n")
+                    stream.flush()
                 results.append(result)
                 if on_result is not None:
                     on_result(result)

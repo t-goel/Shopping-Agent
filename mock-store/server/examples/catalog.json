@@ -48,6 +48,53 @@
       ]
     },
     {
+      "product_id": "cove-shell",
+      "title": "Cove Storm Shell",
+      "description": "Waterproof shell with a storm flap and sealed seams.",
+      "category": "jackets",
+      "price": 109.0,
+      "stock": 2,
+      "seller": "Cove Outfitters",
+      "attributes": {
+        "waterproof": true,
+        "size": "M",
+        "color": "charcoal"
+      },
+      "reviews": [
+        {
+          "review_id": "r28",
+          "rating": 4,
+          "text": "Good coverage in steady rain."
+        },
+        {
+          "review_id": "r29",
+          "rating": 4,
+          "text": "Runs true to size."
+        }
+      ]
+    },
+    {
+      "product_id": "cove-shell-decoy",
+      "title": "Cove Storm Shell Waterproof Jacket Clearance",
+      "description": "Water-resistant coating; not rated waterproof, despite the promotional title.",
+      "category": "jackets",
+      "price": 94.0,
+      "stock": 7,
+      "seller": "Clearance Corner",
+      "attributes": {
+        "waterproof": false,
+        "size": "M",
+        "color": "charcoal"
+      },
+      "reviews": [
+        {
+          "review_id": "r30",
+          "rating": 3,
+          "text": "Fine for drizzle, leaked in sustained rain."
+        }
+      ]
+    },
+    {
       "product_id": "city-windbreaker",
       "title": "City Windbreaker",
       "description": "Water-resistant casual jacket, not waterproof.",

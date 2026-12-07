@@ -75,7 +75,8 @@ def test_ranking_ties_ratings_and_no_reviews():
     a = catalog.products[0].model_copy(deep=True)
     b = a.model_copy(deep=True, update={"product_id": "a-first"})
     assert rank([observation(a), observation(b)], "lowest_price")[0].product.product_id == "a-first"
-    assert rank([observation(catalog.products[4]), observation(a)], "highest_rating")[0].product == a
+    no_reviews = next(product for product in catalog.products if product.product_id == "ridge-pack")
+    assert rank([observation(no_reviews), observation(a)], "highest_rating")[0].product == a
 
 
 def test_rating_then_reviews_breaks_average_ties():
@@ -93,7 +94,7 @@ def test_harness_tasks_complete_against_live_state(task_id):
     catalog, tasks = harness_examples()
     result = run_trial(catalog, tasks[task_id])
     assert result.is_successful, result.model_dump()
-    assert result.tool_calls <= 10
+    assert result.tool_calls <= 11
     if task_id == "cheapest_waterproof_jacket":
         assert len(result.claims) == 2
         assert all(e.status == "supports" for e in result.evidence)
@@ -291,21 +292,21 @@ def test_final_refresh_reranks_late_price_change(new_price):
     catalog.products[1].price = 95
     task = tasks["cheapest_waterproof_jacket"].model_copy(deep=True)
     task.expected.valid_product_ids = ["summit-shell"]
-    # Search plus five listing reads occur before the selected candidate is refreshed.
-    task.mutations = [Mutation(after_observations=6, product_id="ridge-shell", price=new_price)]
+    # Search plus seven listing reads occur before the selected candidate is refreshed.
+    task.mutations = [Mutation(after_observations=8, product_id="ridge-shell", price=new_price)]
     result = run_trial(catalog, task)
     assert result.is_successful
     assert result.selected_product_ids == ["summit-shell"]
-    assert result.tool_calls == 10  # list_stores probe + search + listing reads + cart
+    assert result.tool_calls == 12  # includes a refresh for each of the two contenders
     assert result.cart_items[0].product_id == "summit-shell"
 
 
 def test_late_change_can_preserve_the_same_winner():
     catalog, tasks = harness_examples()
     task = tasks["cheapest_waterproof_jacket"].model_copy(deep=True)
-    task.mutations = [Mutation(after_observations=6, product_id="ridge-shell", price=90)]
+    task.mutations = [Mutation(after_observations=8, product_id="ridge-shell", price=90)]
     result = run_trial(catalog, task)
     assert result.is_successful
     assert result.selected_product_ids == ["ridge-shell"]
-    assert result.tool_calls == 9  # list_stores probe + search + listing reads + cart
+    assert result.tool_calls == 11  # includes one final candidate refresh
     assert result.claims[1]["value"] == 90
