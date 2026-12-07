@@ -1,8 +1,17 @@
+from datetime import datetime, timezone
+
 import pytest
 from pydantic import ValidationError
 
 from shopping_agent.agent.agent import Agent
-from shopping_agent.contracts import ClaudeAnswer
+from shopping_agent.contracts import (
+    ClaudeAnswer,
+    Constraint,
+    ProductObservation,
+    RequestInterpretation,
+    ShoppingRequest,
+)
+from shopping_agent.verifier import eligible
 
 
 def test_claude_answer_requires_product_for_completed_status():
@@ -28,6 +37,7 @@ def test_agent_rejects_non_json_model_output():
 """Provider-free checks of Claude's final-decision boundary."""
 
 import json
+from pathlib import Path
 
 from server.state import load_examples
 from shopping_agent.agent.agent import Agent
@@ -210,16 +220,52 @@ def test_model_budget_omission_is_not_silently_injected():
     assert result.agent_diagnostics.get("verification_rejections")
 
 
-def test_clarification_is_not_nudged_into_a_purchase():
+def test_false_clarification_is_coerced_to_a_product_pick():
+    """A clarify loop cannot override an eligible in-stock observed candidate."""
     catalog, tasks = load_examples()
     clarification = '''{"status":"clarification_needed","product_id":"",
       "response":"Which matters more, capacity or waterproofing?"}'''
+    agent = ScriptedClaude([search("bags"), final(clarification)])
     result = run_trial(catalog, tasks["prefer_comfort_but_require_waterproof_pack"],
-                       agent=ScriptedClaude([search("bags"), final(clarification)]))
-    assert not result.is_successful
+                       agent=agent)
+    assert result.is_successful, result.model_dump()
+    assert result.termination_reason == "completed"
+    assert result.selected_product_ids == ["basalt-carryall"]
+    assert result.cart_items[0].product_id == "basalt-carryall"
+    diagnostics = result.agent_diagnostics
+    assert diagnostics["coerced_from_clarification"] is True
+    # model_status still records what the model actually returned.
+    assert diagnostics["model_status"] == "clarification_needed"
+    assert diagnostics["fallback_status"] == "completed"
+    candidates = diagnostics["false_abstention_candidates"]
+    assert any(item["product_id"] == "basalt-carryall" for item in candidates)
+    assert diagnostics["model_turns"] == 2
+
+
+def test_genuine_clarification_after_search_is_not_overridden():
+    """A question about an attribute the request never constrained stands."""
+    catalog, tasks = load_examples()
+    task = tasks["clarify_jacket_size_nl"]
+    clarification = '''{"status":"clarification_needed","product_id":"",
+      "response":"What jacket size do you need?"}'''
+    agent = ScriptedClaude([search("jackets"), final(clarification)])
+    # Simulate a live interpreter that did not pre-flag the ambiguity.
+    agent.interpretation = RequestInterpretation(
+        request=ShoppingRequest(
+            original_text=task.request.original_text,
+            constraints=[c.model_copy(deep=True) for c in task.request.constraints],
+        ),
+        ranking_rule=task.ranking_rule,
+    )
+    result = run_trial(catalog, task, agent=agent)
+    assert result.is_successful, result.model_dump()
     assert result.termination_reason == "clarification_needed"
-    assert result.response_text.startswith("Which matters more")
+    assert result.selected_product_ids == []
     assert not result.cart_items
+    assert result.agent_diagnostics["model_status"] == "clarification_needed"
+    assert result.agent_diagnostics["clarification_preserved_for_unconstrained_attribute"] is True
+    assert result.agent_diagnostics["false_abstention_candidates"]
+    assert not result.agent_diagnostics.get("coerced_from_clarification")
 
 
 def test_search_limit_is_bounded_to_public_tool_schema():
@@ -442,23 +488,231 @@ def test_stock_drop_rejection_feeds_back_and_agent_recovers_within_budget():
     assert result.tool_calls <= 20
 
 
-def test_repeated_gate_rejections_exhaust_budget_and_abstain():
+def test_repeated_gate_rejections_recover_by_deterministic_fallback():
+    """When turns run out with a rejection, a tool-only runner-up retry recovers."""
     catalog, tasks = load_examples()
     task = tasks["price_hike_recover_to_alternative"].model_copy(deep=True)
-    task.mutations[0].after_observations = 1
+    for mutation in task.mutations:
+        mutation.after_observations = 1
     stale = jacket_decision("ridge-shell", "Ridge Shell is under budget.", 89)
     agent = ScriptedClaude([search("jackets"), final(stale), final(stale)], max_turns=3)
     result = run_trial(catalog, task, agent=agent)
 
-    assert not result.is_successful
-    assert result.termination_reason == "no_valid_product"
-    assert result.selected_product_ids == []
-    assert not result.cart_items
-    assert result.agent_diagnostics["recovery_exhausted"] is True
-    assert len(result.agent_diagnostics["verification_rejections"]) == 2
-    assert "verification" in result.response_text
-    assert not result.agent_diagnostics.get("recovered_after_rejection")
+    assert result.is_successful, result.model_dump()
+    assert result.termination_reason == "completed"
+    assert result.selected_product_ids == ["summit-shell"]
+    assert result.cart_items[0].product_id == "summit-shell"
+    diagnostics = result.agent_diagnostics
+    assert diagnostics["recovered_by_deterministic_fallback"] is True
+    assert diagnostics["selected_by"] == "deterministic_fallback"
+    assert len(diagnostics["verification_rejections"]) == 2
+    assert not diagnostics.get("recovery_exhausted")
+    assert result.response_text.startswith("Selected")
+    assert diagnostics["model_turns"] == 3
+    assert result.tool_calls <= 20
 
     observation = verification_observation(agent.messages_seen)
     assert observation["rejected_product_id"] == "ridge-shell"
-    assert observation["turns_remaining"] == 1
+    # A zero-remaining-turn observation is never sent; no model call can consume it.
+    turns_remaining = []
+    for messages in agent.messages_seen:
+        for message in messages:
+            content = message.get("content")
+            if isinstance(content, str) and content.startswith("{"):
+                try:
+                    payload = json.loads(content)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(payload, dict) and payload.get("type") == "verification_failure":
+                    turns_remaining.append(payload["turns_remaining"])
+    assert turns_remaining == [1]
+
+
+def test_deterministic_fallback_exhaustion_does_not_claim_model_completed():
+    """A final no_valid_product must not carry the rejected pick's model_status."""
+    catalog, tasks = load_examples()
+    stale = jacket_decision("ridge-shell", "Ridge Shell is under budget.", 89)
+    agent = ScriptedClaude([search("jackets"), final(stale)], max_turns=2)
+    result = run_trial(catalog, tasks["no_waterproof_jacket_under_50"], agent=agent)
+
+    # This task expects a no-match, so the abstention is itself a successful trial.
+    assert result.termination_reason == "no_valid_product"
+    assert result.selected_product_ids == []
+    assert not result.cart_items
+    diagnostics = result.agent_diagnostics
+    assert diagnostics["model_status"] == "no_valid_product"
+    assert diagnostics["recovery_exhausted"] is True
+    assert diagnostics["deterministic_fallback_exhausted"] is True
+    assert diagnostics["model_turns"] == 2
+
+
+def _observation(product):
+    return ProductObservation(
+        product=product,
+        source_url="http://testserver/listing",
+        observed_at=datetime.now(timezone.utc),
+    )
+
+
+@pytest.mark.parametrize("product_id,value,expected", [
+    ("ridge-shell", "medium", "M"),
+    ("tarn-fell", 9, "9"),
+    ("tarn-fell", "US 9 men's", "9"),
+])
+def test_live_style_interpreter_sizes_are_normalized(product_id, value, expected):
+    """Provider-sized values must not reject an otherwise eligible product."""
+    catalog, _ = load_examples()
+    product = next(item for item in catalog.products if item.product_id == product_id)
+    observation = _observation(product)
+    normalized = Agent.normalize_constraints(
+        [Constraint(attribute="size", operator="eq", value=value)], [observation]
+    )
+    assert normalized[0].value == expected
+    assert eligible(observation, normalized)
+
+
+def test_capacity_liters_eq_tolerance_requires_approximate_request():
+    catalog, _ = load_examples()
+    product = next(item for item in catalog.products if item.product_id == "basalt-carryall")
+    observation = _observation(product)
+    for value, should_match in ((30, True), (34, True), (50, False)):
+        normalized = Agent.normalize_constraints(
+            [Constraint(attribute="capacity_liters", operator="eq", value=value)],
+            [observation],
+            approximate_capacity=True,
+        )
+        assert normalized[0].tolerance == 5.0
+        assert eligible(observation, normalized) is should_match
+
+    # An exact "eq 34" must not inherit the approximate tolerance and admit a 30 L bag.
+    exact = Agent.normalize_constraints(
+        [Constraint(attribute="capacity_liters", operator="eq", value=34)],
+        [observation],
+    )
+    assert exact[0].tolerance is None
+    assert not eligible(observation, exact)
+
+
+def test_gate_reports_live_refresh_as_its_input_source():
+    """The gate judges a fresh read, so a price moved after the model looked still wins."""
+    catalog, tasks = load_examples()
+    task = tasks["nl_size9_waterproof_shoe_by_rating"].model_copy(deep=True)
+    task.mutations = [Mutation(after_observations=1, product_id="tarn-fell", price=95)]
+    decision = json.dumps({
+        "status": "completed",
+        "product_id": "tarn-fell",
+        "response": "Tarn Fell fits.",
+        "constraints": [
+            {"attribute": "category", "operator": "eq", "value": "footwear"},
+            {"attribute": "waterproof", "operator": "eq", "value": True},
+            {"attribute": "size", "operator": "eq", "value": "9"},
+        ],
+        "ranking_rule": "highest_rating_then_reviews",
+        "claims": [{"field": "price", "value": 91}],
+    })
+    result = run_trial(catalog, task, agent=ScriptedClaude([search("footwear"), final(decision)]))
+
+    assert result.is_successful, result.model_dump()
+    assert result.agent_diagnostics["gate_input_source"] == "live_refresh"
+    searched = result.tool_trace[0]["observation"]["items"][0]["product"]["price"]
+    refreshed = [row for row in result.tool_trace
+                 if row["purpose"] == "verification" and row["name"] == "get_listing"][-1]
+    assert searched == 74
+    assert refreshed["observation"]["product"]["price"] == 95
+    assert result.final_state["products"]["tarn-fell"]["price"] == 95
+
+
+def test_gate_coercion_is_reported_as_a_corrected_constraint():
+    """The gate coerces a stringified boolean for its own check and records doing so."""
+    root = Path(__file__).resolve().parents[1]
+    catalog, tasks = load_examples(tasks_path=root / "data/tasks/harness")
+    task = tasks["cheapest_waterproof_jacket"].model_copy(deep=True)
+    # A structured request can arrive with a stringified boolean from an upstream
+    # interpreter; the gate compares against the listed type and must say so.
+    task.request.constraints = [
+        row.model_copy(update={"value": str(row.value).lower()}) if row.attribute == "waterproof"
+        else row
+        for row in task.request.constraints
+    ]
+    decision = jacket_decision("ridge-shell", "Ridge Shell is the cheapest waterproof M.", 89)
+    result = run_trial(catalog, task, agent=ScriptedClaude([search("jackets"), final(decision)]))
+
+    assert result.agent_diagnostics["corrected_constraints"] == [{
+        "attribute": "waterproof",
+        "from": "true",
+        "to": True,
+        "observed_type": "bool",
+    }]
+    raw = {row["attribute"]: row["value"] for row in result.agent_diagnostics["raw_constraints"]}
+    assert raw["waterproof"] == "true"  # The declared value is kept, not overwritten.
+    # Scoring still reads the declared value, so the gate passing is not a pass.
+    assert not result.is_successful
+    assert result.constraints_satisfied == result.total_constraints - 1
+
+
+def test_abstention_records_whether_a_matching_candidate_was_observed():
+    catalog, tasks = load_examples()
+    decision = '''{"status":"no_valid_product","product_id":"","response":"No match.",
+      "constraints":[{"attribute":"category","operator":"eq","value":"footwear"},
+                     {"attribute":"waterproof","operator":"eq","value":true},
+                     {"attribute":"size","operator":"eq","value":"9"}],
+      "ranking_rule":"highest_rating_then_reviews","claims":[]}'''
+    result = run_trial(catalog, tasks["nl_size9_waterproof_shoe_by_rating"],
+                       agent=ScriptedClaude([search("footwear"), final(decision)]))
+    assert result.termination_reason == "no_valid_product"
+    candidate = result.agent_diagnostics["false_abstention_candidate"]
+    assert candidate["present"] is True
+    assert candidate["source"] == "observation_cache"
+    assert "tarn-fell" in {listing_id.split(":")[-1] for listing_id in candidate["listing_ids"]}
+    assert result.agent_diagnostics["gate_input_source"] == "observation_cache"
+
+
+def test_multi_store_ambiguous_product_id_is_rejected_instead_of_aliased():
+    """Two stores' variants of one product are distinct listings, never one cache slot."""
+    from server.multi_store import load_multi_store_examples
+
+    ingest, tasks = load_multi_store_examples()
+    ambiguous = json.dumps({
+        "status": "completed",
+        "product_id": "ridge-shell",
+        "response": "Trailworks Ridge Shell is the cheapest waterproof shell.",
+        "constraints": JACKET_CONSTRAINTS,
+        "ranking_rule": "lowest_price",
+        "claims": [{"field": "price", "value": 89}],
+    })
+    specific = json.dumps({
+        "status": "completed",
+        "product_id": "ridge-shell",
+        "listing_id": "trailworks-direct:ridge-shell",
+        "store_id": "trailworks-direct",
+        "response": "Trailworks Ridge Shell is the cheapest waterproof shell.",
+        "constraints": JACKET_CONSTRAINTS,
+        "ranking_rule": "lowest_price",
+        "claims": [{"field": "price", "value": 89}],
+    })
+    agent = ScriptedClaude([
+        search("jackets", store_id="trailworks-direct"),
+        search("jackets", store_id="summit-outfitters"),
+        final(ambiguous),
+        final(specific),
+    ])
+    result = run_trial(ingest, tasks["multistore_cheapest_waterproof_shell"], agent=agent)
+
+    assert result.is_successful, result.model_dump()
+    assert result.selected_listing_ids == ["trailworks-direct:ridge-shell"]
+    rejection = result.agent_diagnostics["verification_rejections"][0]
+    assert set(rejection["ambiguous_product_id"]["candidate_listing_ids"]) == {
+        "trailworks-direct:ridge-shell",
+        "summit-outfitters:ridge-shell",
+    }
+    observation = verification_observation(agent.messages_seen)
+    assert "listing_id" in observation["reason"]
+    # Both variants stay visible as candidates so the model can name one.
+    offered = {row["listing_id"] for row in observation["observed_candidates"]
+               if row["product_id"] == "ridge-shell"}
+    assert offered == {"trailworks-direct:ridge-shell", "summit-outfitters:ridge-shell"}
+    # The rejected attempt did not read or buy either variant.
+    listings_read = [
+        row["inputs"]["listing_id"] for row in result.tool_trace if row["name"] == "get_listing"
+    ]
+    assert listings_read == ["trailworks-direct:ridge-shell"]
