@@ -6,9 +6,11 @@ import subprocess
 import multiprocessing
 import platform
 import random
+import signal
 import sys
+import uuid
 import warnings
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
@@ -162,7 +164,9 @@ def failure_record(task, trial_number, reason, duration, trace, error, config) -
         task_id=task.task_id,
         **config["agent"],
         trial_number=trial_number,
-        mode="api",
+        mode=config.get("transport", "api"),
+        browser_actions=list(config.get("browser_actions", {}).values()),
+        browser_action_count=sum(event["kind"] != "read_dom" for event in config.get("browser_actions", {}).values()),
         selected_product_ids=[],
         response_text="Trial interrupted before a final result.",
         constraints_satisfied=0,
@@ -196,6 +200,28 @@ def _build_store(catalog: CatalogExample | IngestCatalog, task: TaskDefinition):
     return create_app, store
 
 
+@contextmanager
+def transport_session(app, transport, artifact_dir, headed, on_action):
+    if transport == "browser":
+        from shopping_agent.tools.browser import browser_session
+        with browser_session(app, artifact_dir, headed=headed, on_action=on_action) as tools:
+            yield tools
+    elif transport == "api":
+        with warnings.catch_warnings():
+            from starlette.exceptions import StarletteDeprecationWarning
+
+            warnings.filterwarnings(
+                "ignore",
+                message=r"Using `httpx` with `starlette\.testclient` is deprecated; install `httpx2` instead\.",
+                category=StarletteDeprecationWarning,
+            )
+            from starlette.testclient import TestClient
+        with TestClient(app) as client:
+            yield CatalogAPI(client)
+    else:
+        raise ValueError("transport must be api or browser")
+
+
 def run_trial(
     catalog: CatalogExample | IngestCatalog,
     task: TaskDefinition,
@@ -205,24 +231,21 @@ def run_trial(
     agent=None,
     on_trace=None,
     max_turns: int | None = None,
+    transport="api",
+    artifact_dir=None,
+    headed=False,
+    on_action=None,
+    on_started=None,
+    on_finished=None,
 ) -> TrialResult:
     """Worker core; suite's parent process supplies the noncooperative deadline."""
-    # Starlette emits this once in every isolated worker while importing its
-    # legacy httpx-backed TestClient. Filter only this known deprecation; leave
-    # unrelated warnings visible. The runner still uses TestClient in process.
-    with warnings.catch_warnings():
-        from starlette.exceptions import StarletteDeprecationWarning
-
-        warnings.filterwarnings(
-            "ignore",
-            message=r"Using `httpx` with `starlette\.testclient` is deprecated; install `httpx2` instead\.",
-            category=StarletteDeprecationWarning,
-        )
-        from starlette.testclient import TestClient
-
     create_app, store = _build_store(catalog, task)
     selected_agent, agent_name = validate_experiment(task=task, agent=agent)
     config = metadata(max_calls, seconds, agent_name, max_turns)
+    config["transport"] = transport
+    if transport == "browser":
+        artifact_dir = Path(artifact_dir or ROOT / "results/browser-artifacts" / uuid.uuid4().hex)
+        config["browser_artifacts"] = str(artifact_dir.resolve())
     if getattr(selected_agent, "max_turns", None) is not None:
         config["max_model_turns"] = selected_agent.max_turns
     config["agent"] = agent_metadata(selected_agent)
@@ -230,14 +253,26 @@ def run_trial(
     config["task_sha256"] = hashlib.sha256(task.model_dump_json().encode()).hexdigest()
     config["catalog_sha256"] = hashlib.sha256(catalog.model_dump_json().encode()).hexdigest()
 
-    with TestClient(create_app(store)) as client:
+    with transport_session(create_app(store), transport, artifact_dir, headed, on_action) as adapter:
+        if transport == "browser":
+            from shopping_agent.tools.browser import DIST
+            frontend_hash = hashlib.sha256()
+            for path in sorted(DIST.rglob("*")):
+                if path.is_file():
+                    frontend_hash.update(str(path.relative_to(DIST)).encode())
+                    frontend_hash.update(path.read_bytes())
+            config.update(frontend_sha256=frontend_hash.hexdigest(),
+                          playwright=version("playwright"), chromium=adapter.browser_version,
+                          headed=headed, viewport={"width": 1440, "height": 1000})
         tools = BudgetedTools(
-            CatalogAPI(client),
+            adapter,
             max_calls=max_calls,
             seconds=seconds,
             on_trace=on_trace,
         )
         start = monotonic()
+        if on_started:
+            on_started()
         error = None
 
         try:
@@ -258,6 +293,8 @@ def run_trial(
         duration = monotonic() - start
         if hasattr(selected_agent, "model_turns"):
             config["model_turns"] = selected_agent.model_turns
+        if on_finished:
+            on_finished()
         snapshot = store.snapshot()
         success, satisfied, total = score(task, output, snapshot)
 
@@ -267,7 +304,7 @@ def run_trial(
             input_tokens=getattr(selected_agent, "input_tokens", None),
             output_tokens=getattr(selected_agent, "output_tokens", None),
             trial_number=trial_number,
-            mode="api",
+            mode=config.get("transport", "api"),
             selected_product_ids=output.selected_product_ids,
             selected_listing_ids=output.selected_listing_ids,
             response_text=output.response_text,
@@ -294,13 +331,16 @@ def run_trial(
             final_state=snapshot,
             error=error,
             agent_diagnostics=output.diagnostics,
+            browser_actions=getattr(adapter, "actions", []),
+            browser_action_count=sum(event["kind"] != "read_dom" for event in getattr(adapter, "actions", [])),
             run_metadata=config,
         )
 
 
-def _worker(send, catalog, task, trial_number, max_calls, seconds, agent, max_turns=None):
+def _worker(send, catalog, task, trial_number, max_calls, seconds, agent, transport, artifact_dir, headed, max_turns=None):
     try:
-        send.send(("started", None))
+        if transport == "browser" and os.name == "posix":
+            os.setsid()  # Chromium and Playwright inherit this worker's process group.
 
         def on_trace(event):
             send.send(("trace", event.model_dump(mode="json")))
@@ -308,6 +348,10 @@ def _worker(send, catalog, task, trial_number, max_calls, seconds, agent, max_tu
         result = run_trial(
             catalog, task, trial_number, max_calls, seconds, agent, on_trace,
             max_turns=max_turns,
+            transport=transport, artifact_dir=artifact_dir, headed=headed,
+            on_action=lambda event: send.send(("browser_action", event)),
+            on_started=lambda: send.send(("started", None)),
+            on_finished=lambda: send.send(("finished", None)),
         )
         send.send(("result", result.model_dump(mode="json")))
 
@@ -326,22 +370,33 @@ def isolated_trial(
     seconds: float = 60,
     agent=None,
     max_turns: int | None = None,
+    transport="api",
+    artifact_dir=None,
+    headed=False,
 ) -> TrialResult:
     if max_calls < 1 or seconds <= 0:
         raise ValueError("budgets must be positive")
 
     selected_agent, selected_name = validate_experiment(task=task, agent=agent)
+    if transport not in {"api", "browser"}:
+        raise ValueError("transport must be api or browser")
+    if transport == "browser":
+        artifact_dir = Path(artifact_dir or ROOT / "results/browser-artifacts" / uuid.uuid4().hex)
+        artifact_dir.mkdir(parents=True, exist_ok=True)
     context = multiprocessing.get_context("spawn")
     receive, send = context.Pipe(duplex=False)
     process = context.Process(
         target=_worker,
-        args=(send, catalog, task, trial_number, max_calls, seconds, selected_agent),
+        args=(send, catalog, task, trial_number, max_calls, seconds, selected_agent, transport, artifact_dir, headed),
         kwargs={"max_turns": max_turns},
     )
     config = metadata(max_calls, seconds, selected_name, max_turns)
     if getattr(selected_agent, "max_turns", None) is not None:
         config["max_model_turns"] = selected_agent.max_turns
     config["agent"] = agent_metadata(selected_agent)
+    config["transport"] = transport
+    if transport == "browser":
+        config["browser_artifacts"] = str(Path(artifact_dir).resolve())
     config["agent_surface"] = task.agent_surface
     config["task_sha256"] = hashlib.sha256(task.model_dump_json().encode()).hexdigest()
     config["catalog_sha256"] = hashlib.sha256(catalog.model_dump_json().encode()).hexdigest()
@@ -351,6 +406,8 @@ def isolated_trial(
     start = monotonic()
     deadline = start + 60  # Separate bounded worker-startup allowance.
     traces = {}
+    browser_actions = {}
+    config["browser_actions"] = browser_actions
 
     try:
         while True:
@@ -384,6 +441,12 @@ def isolated_trial(
                 start = monotonic()
                 deadline = start + seconds
 
+            elif kind == "finished":
+                deadline = monotonic() + 15  # bounded scoring/artifact/teardown allowance
+
+            elif kind == "browser_action":
+                browser_actions[payload["sequence"]] = payload
+
             elif kind == "trace":
                 traces[payload["sequence"]] = payload
 
@@ -403,11 +466,24 @@ def isolated_trial(
 
     finally:
         if process.is_alive():
-            process.terminate()
+            if transport == "browser" and os.name == "posix":
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    process.terminate()
+            elif transport == "browser" and os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True)
+            else:
+                process.terminate()
 
         process.join(timeout=2)
 
         if process.is_alive():
+            if transport == "browser" and os.name == "posix":
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             process.kill()
             process.join()
 
@@ -426,6 +502,9 @@ def run_suite(
     seeds: list[int] | None = None,
     on_result=None,
     max_turns: int | None = None,
+    transport="api",
+    artifact_root=None,
+    headed=False,
 ) -> list[TrialResult]:
     if seeds is None:
         if repetitions < 1:
@@ -439,6 +518,19 @@ def run_suite(
         max_turns if max_turns is not None
         else model_turns_for_tool_budget(max_calls)
     )
+    if transport not in {"api", "browser"}:
+        raise ValueError("transport must be api or browser")
+    if headed and transport != "browser":
+        raise ValueError("--headed requires --transport browser")
+    if transport == "browser":
+        from shopping_agent.tools.browser import require_browser
+        require_browser()
+        if artifact_root is not None:
+            artifact_root = Path(artifact_root)
+        elif output is not None:
+            artifact_root = output.with_name(f"{output.stem}-artifacts")
+        else:
+            artifact_root = ROOT / "results/browser-artifacts"
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
     results: list[TrialResult] = []
@@ -455,7 +547,11 @@ def run_suite(
                 agent, _ = select_agent(agent_name=agent_name, max_turns=effective_turns)
                 result = isolated_trial(
                     catalog, tasks[task_id], trial_number, max_calls, seconds, agent,
-                    max_turns=effective_turns,
+                    max_turns=effective_turns, transport=transport, headed=headed,
+                    artifact_dir=(
+                        artifact_root / f"{trial_number}-{task_id}-{uuid.uuid4().hex[:8]}"
+                        if transport == "browser" else None
+                    ),
                 )
                 result.run_metadata.update(
                     seed=trial_seed,
