@@ -33,6 +33,7 @@ from shopping_agent.tools.api import CatalogAPI
 from shopping_agent.tools.budget import BudgetExceeded, BudgetedTools
 
 ROOT = Path(__file__).resolve().parents[3]
+CLAUDE_CONDITIONS = ("claude", "snippets_only")
 
 
 def model_turns_for_tool_budget(max_calls: int) -> int:
@@ -126,15 +127,17 @@ def select_agent(agent=None, agent_name: str = "rules", max_turns: int | None = 
             return agent, "rules"
         if isinstance(agent, OfflineAgent):
             return agent, agent.condition
-        return agent, "claude" if isinstance(agent, ClaudeAgent) else type(agent).__name__
-    if agent_name == "claude":
-        return (ClaudeAgent(max_turns=max_turns) if max_turns is not None
-                else ClaudeAgent()), "claude"
+        if isinstance(agent, ClaudeAgent):
+            return agent, "snippets_only" if agent.snippets_only else "claude"
+        return agent, type(agent).__name__
+    if agent_name in CLAUDE_CONDITIONS:
+        options = {} if max_turns is None else {"max_turns": max_turns}
+        return ClaudeAgent(snippets_only=agent_name == "snippets_only", **options), agent_name
     if agent_name == "rules":
         return RulesAgent(), "rules"
     if agent_name in CONDITIONS:
         return OfflineAgent(agent_name), agent_name
-    raise ValueError(f"agent_name must be rules, claude, or one of: {', '.join(CONDITIONS)}")
+    raise ValueError(f"agent_name must be one of: {', '.join(('rules',) + CLAUDE_CONDITIONS + CONDITIONS)}")
 
 
 def claude_credentials_available(agent=None) -> bool:
@@ -154,7 +157,7 @@ def validate_experiment(task: TaskDefinition | None = None, tasks: dict[str, Tas
     surface_tasks = list(tasks.values()) if tasks is not None else ([task] if task is not None else [])
     if name == "rules" and any(t.agent_surface == "nl" for t in surface_tasks):
         raise ValueError("Rules agent requires structured tasks; use --tasks data/tasks/harness or --agent claude.")
-    if name == "claude" and not claude_credentials_available(selected):
+    if name in CLAUDE_CONDITIONS and not claude_credentials_available(selected):
         raise ValueError("ANTHROPIC_API_KEY is required for a live Claude benchmark; no trials were run.")
     return selected, name
 

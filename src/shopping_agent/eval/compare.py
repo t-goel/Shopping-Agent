@@ -6,26 +6,33 @@ single agent condition, and the comparison keeps them as separate rows.
 
 from __future__ import annotations
 
+import csv
+from io import StringIO
 from pathlib import Path
 
 from shopping_agent.contracts import TrialResult
 from shopping_agent.eval.report import read_records, summarize
 
 CONDITION_LABELS = {
-    "single_prompt": "Single-prompt LLM",
-    "react": "Vanilla ReAct",
-    "no_verifier": "Proposed agent (no-verifier ablation)",
-    "full": "Proposed agent (with verification gate)",
+    "rules": "Deterministic rules",
+    "single_prompt": "Single-prompt LLM (offline surrogate)",
+    "react": "Vanilla ReAct (offline surrogate)",
+    "no_verifier": "Proposed agent (offline, no verifier)",
+    "full": "Proposed agent (offline, with verification gate)",
+    "claude": "Claude (live, full agent)",
+    "snippets_only": "Claude (live, snippets only)",
 }
 
 COLUMNS = (
     ("label", "Condition"),
     ("success", "Successful / trials"),
     ("success_rate", "Success rate"),
+    ("product_constraint_satisfaction", "Hard constraints met"),
     ("median_tool_calls", "Median calls"),
     ("median_duration_seconds", "Median seconds"),
     ("p95_duration_seconds", "p95 seconds"),
     ("evidence_trials", "Trials with claim evidence"),
+    ("prose_claim_contradiction_rate", "Prose claim contradiction rate"),
     ("verification_calls", "Verification calls"),
 )
 
@@ -48,8 +55,11 @@ def load_conditions(paths: dict[str, Path]) -> dict[str, list[TrialResult]]:
 
 def comparison(paths: dict[str, Path], *, protocol_note: str | None = None) -> dict:
     """Build a comparison-ready summary from per-condition JSONL files."""
+    return compare_records(load_conditions(paths), protocol_note=protocol_note)
 
-    loaded = load_conditions(paths)
+
+def compare_records(loaded: dict[str, list[TrialResult]], *, protocol_note: str | None = None) -> dict:
+    """Build the same comparison directly from completed runs."""
     rows = {}
     for condition, records in loaded.items():
         report = summarize(records)
@@ -65,12 +75,14 @@ def comparison(paths: dict[str, Path], *, protocol_note: str | None = None) -> d
             "trials": overall["trials"],
             "successful": overall["successful"],
             "success_rate": overall["success_rate"],
+            "product_constraint_satisfaction": overall["product_constraint_satisfaction"],
             "median_tool_calls": overall["median_tool_calls"],
             "median_duration_seconds": overall["median_duration_seconds"],
             "p95_duration_seconds": overall["p95_duration_seconds"],
             "evidence_trials": sum(bool(record.evidence) for record in records),
             "tool_calls_by_purpose": overall["tool_calls_by_purpose"],
             "unsupported_claim_rate": overall["unsupported_claim_rate"],
+            "prose_claim_contradiction_rate": overall["prose_claim_contradiction_rate"],
             "failure_categories": overall["failure_categories"],
             "termination_reasons": overall["termination_reasons"],
         }
@@ -106,41 +118,46 @@ def _seconds(value: float | None) -> str:
 
 def markdown_table(result: dict) -> str:
     lines = [
-        "| Condition | Successful / trials | Success rate | Median calls | Median seconds | "
-        "p95 seconds | Trials with claim evidence | Verification calls |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| " + " | ".join(title for _, title in COLUMNS) + " |",
+        "|---|" + "---:|" * (len(COLUMNS) - 1),
     ]
     for row in result["conditions"].values():
         lines.append(
             f"| {row['label']} | {row['successful']}/{row['trials']} | {_rate(row['success_rate'])} | "
+            f"{_rate(row['product_constraint_satisfaction'])} | "
             f"{row['median_tool_calls']} | {_seconds(row['median_duration_seconds'])} | "
             f"{_seconds(row['p95_duration_seconds'])} | {row['evidence_trials']}/{row['trials']} | "
+            f"{_rate(row['prose_claim_contradiction_rate'])} | "
             f"{row['tool_calls_by_purpose'].get('verification', 0)} |"
         )
     return "\n".join(lines)
 
 
 def csv_text(result: dict) -> str:
-    lines = [",".join(f'"{header}"' for _, header in COLUMNS)]
+    output = StringIO()
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(header for _, header in COLUMNS)
     for row in result["conditions"].values():
         values = {
             "label": row["label"],
             "success": f"{row['successful']}/{row['trials']}",
             "success_rate": _rate(row["success_rate"]),
+            "product_constraint_satisfaction": _rate(row["product_constraint_satisfaction"]),
             "median_tool_calls": row["median_tool_calls"],
             "median_duration_seconds": row["median_duration_seconds"],
             "p95_duration_seconds": row["p95_duration_seconds"],
             "evidence_trials": f"{row['evidence_trials']}/{row['trials']}",
+            "prose_claim_contradiction_rate": _rate(row["prose_claim_contradiction_rate"]),
             "verification_calls": row["tool_calls_by_purpose"].get("verification", 0),
         }
-        lines.append(",".join(str(values[key]) for key, _ in COLUMNS))
-    return "\n".join(lines) + "\n"
+        writer.writerow(values[key] for key, _ in COLUMNS)
+    return output.getvalue()
 
 
 def protocol_lines(result: dict) -> list[str]:
     protocol = result["protocol"]
     lines = [
-        f"- Tasks: {protocol['task_count']} natural-language tasks",
+        f"- Tasks: {protocol['task_count']} ({protocol['agent_surface']} input)",
         f"- Seeds: {', '.join(str(seed) for seed in protocol['seeds'])} "
         f"({len(protocol['seeds'])} per task)",
         f"- Trials per condition: {protocol['trials_per_condition']}",

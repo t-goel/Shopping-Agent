@@ -1,12 +1,13 @@
 """Run from a checkout: PYTHONPATH=src python -m shopping_agent.cli ..."""
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from shopping_agent.agent.baselines import CONDITIONS
 from shopping_agent.eval.audit import audit_path
 from shopping_agent.eval.compare import (
-    comparison,
+    compare_records,
     csv_text,
     markdown_table,
     protocol_lines,
@@ -20,7 +21,15 @@ from shopping_agent.eval.report import (
     read_records,
     summarize,
 )
-from shopping_agent.eval.runner import ROOT, load_store_modules, run_suite
+from shopping_agent.eval.runner import (
+    CLAUDE_CONDITIONS,
+    ROOT,
+    load_store_modules,
+    run_suite,
+    validate_experiment,
+)
+
+AGENT_CHOICES = ("rules",) + CLAUDE_CONDITIONS + CONDITIONS
 
 
 def positive_int(value):
@@ -60,19 +69,27 @@ def load_suite(mode, tasks_path=None, catalog_path=None):
 
 
 def run_comparison(args, parser):
-    conditions = [item.strip() for item in args.conditions.split(",") if item.strip()]
-    unknown = [item for item in conditions if item not in CONDITIONS]
+    conditions = list(dict.fromkeys(item.strip() for item in args.conditions.split(",") if item.strip()))
+    unknown = [item for item in conditions if item not in AGENT_CHOICES]
     if not conditions or unknown:
-        parser.error(f"--conditions must be a nonempty subset of: {', '.join(CONDITIONS)}")
-    if args.output_dir.exists():
+        parser.error(f"--conditions must be a nonempty subset of: {', '.join(AGENT_CHOICES)}")
+    if args.output_dir is not None and args.output_dir.exists():
         parser.error(f"{args.output_dir} already exists; choose a new output directory")
 
     catalog, tasks = load_suite(args.mode, args.tasks, args.catalog)
-    args.output_dir.mkdir(parents=True)
-    paths = {}
     for condition in conditions:
-        path = args.output_dir / f"{condition}.jsonl"
-        run_suite(
+        try:
+            validate_experiment(tasks=tasks, agent_name=condition)
+        except ValueError as exc:
+            parser.error(str(exc))
+    if args.output_dir is not None:
+        args.output_dir.mkdir(parents=True)
+    records = {}
+    for condition in conditions:
+        path = args.output_dir / f"{condition}.jsonl" if args.output_dir is not None else None
+        if not args.json:
+            print(f"Running {condition} ({len(tasks) * len(args.seeds)} trials)", file=sys.stderr, flush=True)
+        records[condition] = run_suite(
             catalog, tasks, path,
             agent_name=condition,
             seeds=args.seeds,
@@ -80,25 +97,25 @@ def run_comparison(args, parser):
             seconds=args.timeout,
             max_turns=args.max_turns,
         )
-        paths[condition] = path
 
-    result = comparison(
-        paths,
+    result = compare_records(
+        records,
         protocol_note=(
-            "Offline deterministic model surrogates; no Anthropic API key was used. "
-            "A live provider-backed run uses --agent claude and is reported separately."
+            "Claude and snippets-only use live Anthropic inference. Conditions labeled "
+            "offline are deterministic surrogates."
         ),
     )
-    (args.output_dir / "comparison.json").write_text(
-        json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    (args.output_dir / "comparison.csv").write_text(csv_text(result), encoding="utf-8")
     table = markdown_table(result)
-    (args.output_dir / "table1.md").write_text(
-        "# Table 1: natural-language suite by condition\n\n"
-        + table + "\n\n## Protocol\n\n"
-        + "\n".join(protocol_lines(result)) + "\n",
-        encoding="utf-8",
-    )
+    if args.output_dir is not None:
+        (args.output_dir / "comparison.json").write_text(
+            json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        (args.output_dir / "comparison.csv").write_text(csv_text(result), encoding="utf-8")
+        (args.output_dir / "table1.md").write_text(
+            "# Table 1: benchmark suite by condition\n\n"
+            + table + "\n\n## Protocol\n\n"
+            + "\n".join(protocol_lines(result)) + "\n",
+            encoding="utf-8",
+        )
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
     else:
@@ -138,7 +155,7 @@ def main(argv=None):
     )
     run.add_argument("--timeout", type=positive_seconds, default=60)
     run.add_argument(
-        "--agent", choices=("rules", "claude") + CONDITIONS, default="rules",
+        "--agent", choices=AGENT_CHOICES, default="rules",
         help="offline conditions: " + ", ".join(CONDITIONS),
     )
     run.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary")
@@ -156,14 +173,17 @@ def main(argv=None):
         "compare", help="Run the NL-suite baseline matrix across three seeds and build Table 1",
     )
     compare_cmd.add_argument(
-        "--output-dir", type=Path, required=True,
-        help="new directory for per-condition JSONL, comparison.json, comparison.csv, table1.md",
+        "--output-dir", type=Path,
+        help="optional new directory for per-condition JSONL and comparison reports",
     )
     compare_cmd.add_argument("--mode", choices=("multi-store", "flat"), default="flat")
     compare_cmd.add_argument("--tasks", type=Path, default=None)
     compare_cmd.add_argument("--catalog", type=Path, default=None)
     compare_cmd.add_argument("--seeds", type=seed_list, default=[1, 2, 3])
-    compare_cmd.add_argument("--conditions", default=",".join(CONDITIONS))
+    compare_cmd.add_argument(
+        "--conditions", default=",".join(CONDITIONS),
+        help="comma-separated agents; defaults to the four offline conditions",
+    )
     compare_cmd.add_argument("--max-calls", type=positive_int, default=20)
     compare_cmd.add_argument(
         "--max-turns", type=positive_int, default=None,

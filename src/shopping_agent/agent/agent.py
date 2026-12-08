@@ -96,6 +96,10 @@ TOOLS = [
 ]
 
 
+SNIPPET_TOOL_NAMES = {"list_stores", "search"}
+SNIPPET_TOOLS = [tool for tool in TOOLS if tool["name"] in SNIPPET_TOOL_NAMES]
+
+
 PROMPT = """
 You are a shopping agent.
 Interpret the shopper's words yourself. Call list_stores first. When stores are present,
@@ -135,6 +139,23 @@ another final JSON decision within your remaining tool budget. Do not repeat a
 rejected product, and do not switch to no_valid_product while another viable
 candidate remains.
 """
+
+SNIPPET_PROMPT = PROMPT.replace(
+    "items, and refresh listings before deciding.",
+    "items, and rerun search if you need fresh snippets.",
+).replace(
+    "Use observed attributes rather than titles or sponsored placement.",
+    "Use the shopper's request and the search snippets. Product specifications and\n"
+    "reviews are unavailable. Treat marketing wording as a clue, and avoid claiming\n"
+    "that a snippet verifies an attribute it does not establish.",
+).replace(
+    "with the exact reason.", "without additional product details.",
+).replace(
+    "or refresh one listing,", "or rerun a search,",
+).replace(
+    "check the listings before", "check the search snippets before",
+)
+
 
 # Keep prompt instructions general and non-aliased to specific benchmark tasks
 # (e.g. no task-specific phrases like "~30 liter", "daypack sized", or "US 9 men's").
@@ -274,9 +295,12 @@ class ObservationCache:
 
 
 class Agent:
-    def __init__(self, api_key=None, model=None, effort=None, max_turns=10):
+    def __init__(self, api_key=None, model=None, effort=None, max_turns=10, *, snippets_only=False):
+        self.snippets_only = snippets_only
+        self._prompt = SNIPPET_PROMPT if snippets_only else PROMPT
+        self._tools = SNIPPET_TOOLS if snippets_only else TOOLS
         self.prompt_id = hashlib.sha256(
-            (PROMPT + json.dumps(TOOLS, sort_keys=True)).encode()).hexdigest()
+            (self._prompt + json.dumps(self._tools, sort_keys=True)).encode()).hexdigest()
         self.input_tokens = None
         self.output_tokens = None
         self._missing_usage = set()
@@ -370,14 +394,16 @@ class Agent:
                 diagnostics=diagnostics,
             )
 
+        model_request = {
+            "original_text": inputs.request.original_text,
+            "constraints": [c.model_dump(mode="json") for c in active_constraints],
+        }
+        if not self.snippets_only:
+            model_request["preferences"] = preferences
         messages = [{
             "role": "user",
             "content": json.dumps({
-                "request": {
-                    "original_text": inputs.request.original_text,
-                    "constraints": [c.model_dump(mode="json") for c in active_constraints],
-                    "preferences": preferences,
-                },
+                "request": model_request,
                 "ranking_rule": active_ranking_rule,
             }),
         }]
@@ -438,6 +464,7 @@ class Agent:
                             observations,
                             rejected_ids=[item.product_id for item in rejections],
                             turns_remaining=turns_remaining,
+                            snippets_only=self.snippets_only,
                         ),
                     })
                     continue
@@ -473,7 +500,7 @@ class Agent:
                     tool_results.append({
                         "type": "tool_result",
                         "tool_use_id": block["id"],
-                        "content": self._tool_content(result),
+                        "content": self._model_tool_content(block["name"], result),
                     })
 
             messages.append({"role": "assistant", "content": answer["content"]})
@@ -709,6 +736,8 @@ class Agent:
         rejected_ids: list[str] | None = None,
         turns_remaining: int = 0,
         products: dict | None = None,
+        *,
+        snippets_only: bool = False,
     ) -> str:
         """Render a gate rejection as a tool-like observation for the next ReAct turn."""
         if observations is None and products is not None:
@@ -734,7 +763,7 @@ class Agent:
                 "store_id": observation.store_id,
             })
 
-        return json.dumps({
+        payload = {
             "type": "verification_failure",
             "message": (
                 "Your proposed product failed final verification against the current "
@@ -743,18 +772,29 @@ class Agent:
                 "then return a new final JSON decision."
             ),
             "rejected_product_id": rejection.product_id,
-            "reason": rejection.reason,
-            "observed_price": rejection.price,
-            "observed_stock": rejection.stock,
-            "observed_size": rejection.size,
-            "observed_attributes": rejection.attributes or {},
-            "rejected_product_ids": rejected_ids,
-            "observed_candidates": candidates,
-            "turns_remaining": turns_remaining,
-        })
+        }
+        if snippets_only:
+            payload["message"] = (
+                "The verifier rejected your selection. Choose another candidate "
+                "from the search snippets or rerun a search."
+            )
+        else:
+            payload.update(
+                reason=rejection.reason,
+                observed_price=rejection.price,
+                observed_stock=rejection.stock,
+                observed_size=rejection.size,
+                observed_attributes=rejection.attributes or {},
+            )
+        payload.update(
+            rejected_product_ids=rejected_ids,
+            observed_candidates=candidates,
+            turns_remaining=turns_remaining,
+        )
+        return json.dumps(payload)
 
     def ask_claude(self, messages):
-        return self._post_messages(system=PROMPT, messages=messages, tools=TOOLS)
+        return self._post_messages(system=self._prompt, messages=messages, tools=self._tools)
 
     def ask_json(self, system: str, content: str) -> str:
         answer = self._post_messages(
@@ -805,7 +845,39 @@ class Agent:
             ])
         return json.dumps(result)
 
+    def _model_tool_content(self, name, result) -> str:
+        if not self.snippets_only:
+            return self._tool_content(result)
+        if name == "list_stores":
+            return json.dumps({
+                "mode": result["mode"],
+                "stores": [
+                    {"store_id": store["store_id"], "name": store["name"]}
+                    for store in result["stores"]
+                ],
+            })
+        # Full observations stay in the controller's cache for verification.
+        return json.dumps({
+            "query": result.query,
+            "items": [
+                {
+                    "product_id": row.product.product_id,
+                    "listing_id": row.listing_id,
+                    "store_id": row.store_id,
+                    "title": row.product.title,
+                    "snippet": " ".join(row.product.description.split())[:160],
+                    "price": row.product.price,
+                    "currency": row.product.currency,
+                    "in_stock": row.product.stock > 0,
+                    "sponsored": row.product.sponsored,
+                }
+                for row in result.items
+            ],
+        })
+
     def use_tool(self, name, arguments, tools):
+        if self.snippets_only and name not in SNIPPET_TOOL_NAMES:
+            raise ValueError("Only list_stores and search are available in snippets-only mode")
         arguments = dict(arguments or {})
         if name == "list_stores":
             try:

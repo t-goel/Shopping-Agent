@@ -138,6 +138,31 @@ and `table1.md`. The executed comparison and its caveats are in
 [NL suite comparison](docs/pilot/nl-comparison-update-4.md). Conditions are
 never pooled in a single report: each has its own model/prompt identity.
 
+For the live **search snippets only** ablation, use the same model, transport,
+seeds, and limits as a matching `--agent claude` run:
+
+```sh
+PYTHONPATH=src python -m shopping_agent.cli run --mode flat --agent snippets_only --seeds 1,2,3
+```
+
+This condition requires `ANTHROPIC_API_KEY`. Claude sees the original request and
+search cards with a short description, price, availability, and listing identity.
+Structured product details, reviews, and the separate preference list are withheld.
+The controller still uses full observations for deterministic verification and
+fallback. Verification rejections tell Claude to try another candidate without
+revealing hidden product facts. Add `--output` to save JSONL for either transport.
+
+To print all six natural-language conditions in one table with three trials per
+task, run the following with `ANTHROPIC_API_KEY` set:
+
+```sh
+PYTHONPATH=src python -m shopping_agent.cli compare --mode flat --seeds 1,2,3 \
+  --conditions single_prompt,react,no_verifier,full,claude,snippets_only
+```
+
+Add `--output-dir` to save the comparison files. The rules baseline is available
+on structured tasks, and the no-verifier condition in this table runs offline.
+
 See [parallel handoff](docs/parallel-handoff.md), [Update 2 draft](docs/project-update-2.md),
 and [reviewed pilot records](docs/pilot/rules-2026-10-12-reviewed.jsonl).
 
